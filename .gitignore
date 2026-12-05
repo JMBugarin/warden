@@ -1,0 +1,21 @@
+# Binaries
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Coverage and profiles
+coverage.*
+*.pprof
+
+# Local tooling
+.env
+.envrc
+*.local.yaml
+/.idea/
+/.vscode/
+.DS_Store
+
+# Benchmark output (published results are committed under bench/results/)
+/bench/tmp/
