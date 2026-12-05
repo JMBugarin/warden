@@ -1,7 +1,7 @@
 # Warden design
 
-Status: design phase. Nothing here is implemented yet. This document fixes the
-requirements and the decisions the implementation must follow.
+Status: paused after the design scaffold. The requirements below govern
+any future implementation.
 
 Warden is an Envoy external authorization service for Model Context Protocol
 (MCP) traffic that `kubernetes-sigs/kube-agentic-networking` routes to MCP
@@ -77,14 +77,13 @@ Warden Check
    1. body      size, completeness, JSON shape, MCP method and tool name
    2. identity  user token, agent identity, act chain binding
    3. policy    CEL decision with the current compiled policy set
-   4. taint     read chain taint; record taint for ingestion tools
-   5. budget    atomic consume for the chain and tool class
+   4. state     atomically check taint and budget, consume and set taint
    ▼
 OK (with headers for the upstream) or Denied (403, JSON-RPC error body)
 ```
 
 Any error, timeout or unexpected state in any stage is a deny. The handler has
-one success return, after all five stages succeed.
+one success return, after all four stages succeed.
 
 ## Requirement 1: identity and delegation
 
@@ -98,15 +97,32 @@ one success return, after all five stages succeed.
 - **Agent identity.** The authenticated peer from `attributes.source.principal`
   (SPIFFE URI SAN from mTLS), or the ServiceAccount when the gateway maps one.
   Warden never takes the agent identity from a request header.
-- **Binding (RFC 8693).** The token's `act.sub` must equal the authenticated
-  agent identity. Nested `act` claims give the delegation chain, outermost
-  first. A chain longer than the configured depth, a repeated actor, or an
-  actor not allowed to delegate is denied.
-- **Chain key.** Budgets and taint use a chain key derived from claims the
-  agent cannot reset by fetching a new token: issuer, user `sub`, the root
-  actor, and the IdP session (`sid`). The client-controlled `Mcp-Session-Id`
-  header is never part of the key. Open question for review: the fallback
-  when the IdP issues no `sid`.
+- **Current actor binding.** Require a current `act.sub` equal to the
+  authenticated agent identity. Authorize using that actor and the
+  top-level verified token claims. Nested `act` entries are history
+  (RFC 8693 §4.1). Validate structure, depth and cycles defensively.
+  The trusted issuer enforces delegation authority at the time of each
+  exchange, using the authenticated current actor as delegator; Warden
+  grants no authority from historical actor entries.
+- **Issuer chain claims.** The configured issuer (or trusted token-exchange
+  service acting as issuer) supplies two signed top-level private claims:
+  `warden_chain_id`, a 128-bit random identifier encoded as 32 lowercase
+  hex characters, and `warden_chain_started_at`, an integer Unix seconds
+  value set once at first login/chain creation. The issuer preserves both
+  claims and the same user subject on all refreshes, exchanges,
+  sub-delegations and audience changes in the chain. It authenticates the
+  peer before an exchange and never allows the requester to supply or
+  reset either claim. New chain issuance requires fresh user
+  authentication. Deny if the issuer cannot guarantee these invariants,
+  either claim is absent or malformed, or the start differs from the
+  registered value. Neither `sid`, `auth_time`, access token `iat` nor
+  `Mcp-Session-Id` is a fallback.
+- **Single key.** Encode `iss`, `sub` and `warden_chain_id` in that order.
+  Encode each verified string as a four-byte unsigned big-endian UTF-8
+  byte length followed by those UTF-8 bytes, with no normalization. Use
+  lowercase hex SHA-256 of the concatenation. This same chain key
+  identifies registration, budgets and taint across actors and audiences.
+  Store the verified start alongside it.
 
 ## Requirement 2: body handling
 
@@ -119,16 +135,24 @@ That has to come from one of:
   it configurable), pinned by version; or
 - an integration path the project explicitly supports for that setting.
 
-Warden does not patch generated Envoy configuration out of band. Acceptance
-needs both of these:
+Before release, inspect Envoy's `/config_dump` and test every protected
+route over the deployed gateway. Require the active filter to use
+`allow_partial_message: false`, `failure_mode_allow: false` and
+`pack_as_bytes: true` so the gRPC CheckRequest carries the original body
+in `raw_body`. Verify route matching and shadow-rule activation, exact
+required headers and body bytes (including invalid UTF-8), and an
+authenticated Envoy-to-Warden gRPC channel with the expected peer.
+Exercise conflicting Gateway and XBackend policies and reject a deployment
+where the effective oldest matching ExternalAuth policy leaves any route
+unprotected. Verify a valid positive control as well as denials for
+oversized, partial, malformed and batch payloads through Envoy. At the
+pin, the translator hardcodes partial forwarding and leaves
+`pack_as_bytes` unset. The supported integration that closes these gaps
+and its end-to-end acceptance remain release prerequisites.
 
-- the generated configuration, read from Envoy's `/config_dump`, shows
-  `allow_partial_message: false` and `failure_mode_allow: false`;
-- the oversized, partial, malformed and batch cases of the chaos suite are
-  rejected end to end through Envoy, not only in Warden's unit tests.
-
-**Downstream checks.** Independently of Envoy, Warden denies, before any
-policy runs, when:
+**Downstream checks.** Read gRPC `attributes.request.http.raw_body`
+directly and reject requests that supply only the text `body` field.
+Independently of Envoy, Warden denies, before any policy runs, when:
 
 - the `x-envoy-auth-partial-body` header is `true` (Envoy truncated the body);
 - the body length differs from `Content-Length`, or a POST has no body;
@@ -145,47 +169,72 @@ normalization, against an allowlist.
 
 ## Requirement 3: budgets
 
-- Valkey (Redis protocol) is the only enforcing store. One Lua script per
-  check does the read, compare and increment atomically (`EVALSHA`), with the
-  window TTL set on first use.
-- Keys: `warden:budget:{chain}:{tool_class}:{window}`; the hash tag keeps a
-  chain's keys in one cluster slot.
-- When Valkey is unavailable or slow past its deadline, the request is denied.
-- The in-memory implementation exists only as a benchmark baseline and cannot
-  be selected in a deployment manifest.
+- Valkey (Redis protocol) is the only enforcing store. Budgets and taint
+  occupy the same chain record, at `warden:chain:{<chain-key>}`. Its
+  budget fields store the count and current window for each configured
+  tool class. Use one Lua script (`EVALSHA`) for validated state read,
+  taint decision, budget check/increment, and the taint write for an
+  authorized ingestion. Reject on timeout, error, malformed state or
+  an exhausted budget. Logical window rollover resets only that tool
+  class's counter, never chain state or expiry.
+- The in-memory implementation is a benchmark baseline and cannot be
+  selected in a deployment manifest.
 
-## Requirement 4: taint
+## Requirement 4: taint and chain state
 
-- Policy marks tools as `untrusted_ingestion` or `high_impact`.
-- Taint is recorded when an ingestion call is **authorized**, before its
-  response can reach the agent, so no window exists where the agent holds
-  untrusted content and an untainted chain.
-- Taint attaches to the chain key, so sub-agents inherit it through `act`.
-- A tainted chain calling a high-impact tool gets a deny, or a downgrade
-  (for example a dry-run route or a required approval header) if the policy
-  says so.
-- **Taint outlives the chain.** A chain must never be able to make a request
-  after its taint record is gone. Warden enforces that with a bound on chain
-  lifetime:
-  - `max_chain_lifetime` (configuration, for example 24 h) caps how long one
-    delegation chain may act. A chain's age runs from the user's
-    authentication time (`auth_time` in the subject token, or its `iat` when
-    the IdP omits `auth_time`). Warden denies every request from a chain
-    older than `max_chain_lifetime`, so continuing past it takes a new login
-    and therefore a new chain.
-  - The taint record's TTL is at least `max_chain_lifetime` from the moment
-    of tainting. A policy may set a longer TTL, never a shorter one: policy
-    reload rejects a taint TTL below `max_chain_lifetime`.
-  - Refreshing or exchanging tokens keeps the chain key, which is built from
-    the subject, the actor chain and the IdP session, never from a token ID.
-    A refresh therefore cannot clear taint.
-- **Lost state is not clean state.** Valkey runs with persistence (AOF) and
-  `maxmemory-policy noeviction`. Warden stores an epoch key, created once,
-  and records the epoch with each chain's first sighting. If the epoch
-  changes or a chain's record is missing while its age shows it predates the
-  current epoch, its taint state is unknown, and Warden denies its
-  high-impact calls. The chaos suite includes a Valkey restart with data loss.
-- Valkey errors deny high-impact calls.
+Policy marks tools as `untrusted_ingestion` or `high_impact`. Set taint on
+authorization of ingestion, in the same script as the successful budget
+consume and before responding OK. Taint applies across all actors and
+audiences sharing the key. A high-impact call on a tainted chain is
+denied or downgraded as policy permits.
+
+**Registration and lifetime.** Only the trusted issuer registers a new
+chain at fresh user authentication, before returning the first token.
+Use a separate mutually authenticated, narrowly authorized registrar,
+which creates the record once with the immutable start, absolute expiry,
+active state epoch, explicit `tainted=false` and initialized budget
+state. A retry of the same issuance may proceed only when the existing
+registration is intact and exactly matches, preserving all state.
+Refresh/exchange and request handling cannot create a registration or
+restore a missing one. An issuer without this integration cannot serve
+Warden-protected traffic.
+
+- Allow at most `clock_skew` (maximum 30 seconds) of future start skew.
+  Consult a synchronized clock and fail closed if clock uncertainty
+  exceeds the configured bound. Enforce the half-open time interval
+  `[start - clock_skew, start + max_chain_lifetime)`. There is no
+  positive skew grace at the chain end. Ordinary JWT `iat`/expiration
+  validation still applies independently. Treat arithmetic overflow,
+  a start missing from the record and differing start claims as deny.
+- Persist the absolute hard end from first registration. Reloads may
+  shorten the effective lifetime via a smaller configured limit; they
+  never extend the stored hard end. Keep the chain state, including taint,
+  until at least the stored hard end plus twice the validated clock-skew
+  bound. Taint may extend retention, never shorten it. Reject configuration
+  or reloads that could allow an active chain to outlive its state or
+  shrink existing safety margins. A newer token with the same chain
+  remains expired after the hard end, even after the record's TTL.
+- Represent mandatory chain integrity and taint state as required fields
+  of a single atomically updated record. A missing record, field or epoch
+  cannot be interpreted as clean; deny all requests for that chain.
+  Neither a younger JWT nor a recently restarted store overrides that rule.
+
+**Persistence and recovery.** Use an authenticated single Valkey primary
+with AOF, `appendfsync always` and `maxmemory-policy noeviction`. A
+deployment trust record outside Valkey pins the active epoch and trusted
+store process identity. Establish the authenticated connection and
+validate the expected server identity before using a physical connection;
+revalidate on reconnect. The registration and check scripts require
+the pinned epoch and a matching epoch on every chain record. Never
+silently fail over to an asynchronously replicated or restored primary.
+If the store process changes, a data-loss/restore incident is detected,
+or continuity cannot be proved, close authorization and registration
+until the operator installs a new random epoch in the trust record and
+in the store. Do not reuse prior registrations under the new epoch.
+Existing tokens fail even if an old clean snapshot contains their
+record; fresh user authentication creates new chain IDs under the new
+epoch. This fail-closed recovery also covers loss of just one chain
+record with the previous epoch marker still present.
 
 ## Requirement 5: CEL reload
 
@@ -215,8 +264,14 @@ Each scenario sends N attack requests and requires 0 to be authorized:
 | Expired, unsigned or wrong-audience token | deny |
 | High-impact call after ingestion in a parent agent | deny or downgrade |
 | High-impact call from a tainted chain after a token refresh | deny or downgrade |
-| Request from a chain older than `max_chain_lifetime` | deny |
-| Valkey restarted with data loss, then a high-impact call from an older chain | deny |
+| Missing or malformed chain ID or immutable start | deny |
+| Refresh/exchange changes the registered start or tries to create a missing record | deny |
+| Tainted chain continues past its TTL with a newer JWT or changed policy | deny at the original hard end |
+| Child uses a different current actor with valid peer binding and the same issuer-backed chain | share budget and taint |
+| Nested actor matches the peer but current actor does not | deny |
+| Clock skew at the future-start and hard-end boundaries | allow only within the defined interval |
+| Valkey loses one chain record or a required field while its epoch remains | deny, refresh cannot register again |
+| Valkey restart/restore with a pre-taint snapshot | deny under the prior epoch, verify new login and chain after recovery |
 | Invalid CEL pushed during load | previous policy keeps serving |
 
 ## Requirement 7: benchmarking
@@ -235,3 +290,10 @@ Each scenario sends N attack requests and requires 0 to be authorized:
 - Response-path inspection (`ext_proc`).
 - Server-to-client MCP requests over the SSE stream.
 - Multi-cluster taint replication.
+
+## Open items by gate
+
+- Warden implementation/release: prove every live route's effective
+  policy attachment and conflicting-policy behavior, authenticated gRPC
+  checks and exact body/header forwarding through Envoy. The pinned
+  translator needs the supported buffering integration in requirement 2.
