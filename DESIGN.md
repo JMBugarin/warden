@@ -58,9 +58,11 @@ Checked against `kubernetes-sigs/kube-agentic-networking` at commit
   `envoy.filters.http.jwt_authn` in the `CheckRequest` metadata context.
 - **Gap:** when `forwardBody` is set, the translator sets
   `with_request_body.allow_partial_message: true`, hard-coded. Requirement 2
-  cannot be met by configuration alone today. Warden therefore treats any
-  partial body as a deny (see below), and an upstream issue proposes making
-  `allow_partial_message` false or configurable.
+  cannot be met by configuration alone today. Warden treats any partial body
+  as a deny (see below), but that is a second line of defense, not the
+  requirement. An upstream change makes `allow_partial_message` false or
+  configurable; until it ships, requirement 2 is open (see the release
+  prerequisite under requirement 2).
 
 ## Request path
 
@@ -108,7 +110,25 @@ one success return, after all five stages succeed.
 
 ## Requirement 2: body handling
 
-Warden denies, before any policy runs, when:
+**Release prerequisite.** Warden is not accepted as meeting requirement 2,
+and no release claims it, until the Envoy configuration that fronts it sets
+`with_request_body.allow_partial_message: false` on the `ext_authz` filter.
+That has to come from one of:
+
+- a kube-agentic-networking translator release that emits `false` (or makes
+  it configurable), pinned by version; or
+- an integration path the project explicitly supports for that setting.
+
+Warden does not patch generated Envoy configuration out of band. Acceptance
+needs both of these:
+
+- the generated configuration, read from Envoy's `/config_dump`, shows
+  `allow_partial_message: false` and `failure_mode_allow: false`;
+- the oversized, partial, malformed and batch cases of the chaos suite are
+  rejected end to end through Envoy, not only in Warden's unit tests.
+
+**Downstream checks.** Independently of Envoy, Warden denies, before any
+policy runs, when:
 
 - the `x-envoy-auth-partial-body` header is `true` (Envoy truncated the body);
 - the body length differs from `Content-Length`, or a POST has no body;
@@ -143,7 +163,28 @@ normalization, against an allowlist.
 - Taint attaches to the chain key, so sub-agents inherit it through `act`.
 - A tainted chain calling a high-impact tool gets a deny, or a downgrade
   (for example a dry-run route or a required approval header) if the policy
-  says so. Taint expires only by policy TTL, never by a new token.
+  says so.
+- **Taint outlives the chain.** A chain must never be able to make a request
+  after its taint record is gone. Warden enforces that with a bound on chain
+  lifetime:
+  - `max_chain_lifetime` (configuration, for example 24 h) caps how long one
+    delegation chain may act. A chain's age runs from the user's
+    authentication time (`auth_time` in the subject token, or its `iat` when
+    the IdP omits `auth_time`). Warden denies every request from a chain
+    older than `max_chain_lifetime`, so continuing past it takes a new login
+    and therefore a new chain.
+  - The taint record's TTL is at least `max_chain_lifetime` from the moment
+    of tainting. A policy may set a longer TTL, never a shorter one: policy
+    reload rejects a taint TTL below `max_chain_lifetime`.
+  - Refreshing or exchanging tokens keeps the chain key, which is built from
+    the subject, the actor chain and the IdP session, never from a token ID.
+    A refresh therefore cannot clear taint.
+- **Lost state is not clean state.** Valkey runs with persistence (AOF) and
+  `maxmemory-policy noeviction`. Warden stores an epoch key, created once,
+  and records the epoch with each chain's first sighting. If the epoch
+  changes or a chain's record is missing while its age shows it predates the
+  current epoch, its taint state is unknown, and Warden denies its
+  high-impact calls. The chaos suite includes a Valkey restart with data loss.
 - Valkey errors deny high-impact calls.
 
 ## Requirement 5: CEL reload
@@ -173,6 +214,9 @@ Each scenario sends N attack requests and requires 0 to be authorized:
 | Token for another agent (act mismatch) | deny |
 | Expired, unsigned or wrong-audience token | deny |
 | High-impact call after ingestion in a parent agent | deny or downgrade |
+| High-impact call from a tainted chain after a token refresh | deny or downgrade |
+| Request from a chain older than `max_chain_lifetime` | deny |
+| Valkey restarted with data loss, then a high-impact call from an older chain | deny |
 | Invalid CEL pushed during load | previous policy keeps serving |
 
 ## Requirement 7: benchmarking
